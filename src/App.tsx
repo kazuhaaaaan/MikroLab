@@ -9,6 +9,103 @@ import {
   FolderOpen, ZoomIn, ZoomOut, Move
 } from 'lucide-react';
 
+/* ============================================================================
+ * MOBILE UX PATCH — added on top of the original desktop-only implementation.
+ * Nothing below this banner touches RouterOS/DHCP/routing/CLI simulation
+ * logic. It only adds small, self-contained helpers used by the UI layer.
+ * ========================================================================= */
+
+// Tracks viewport size so the UI can switch between desktop / tablet / phone
+// layouts and so node/selection sizing can respond to real screen width
+// instead of only CSS breakpoints (needed for the "selected node scale boost"
+// and "auto node size" requirements).
+const useViewport = () => {
+  const [size, setSize] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+  useEffect(() => {
+    const onResize = () => setSize({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+  return {
+    ...size,
+    isPhone: size.width < 640,
+    isTablet: size.width >= 640 && size.width < 1024,
+    isDesktop: size.width >= 1024,
+  };
+};
+
+// Node footprint per breakpoint (Bug fix / spec: "NODE SIZE").
+const getNodeSize = (width: number): { w: number; h: number } => {
+  if (width < 360) return { w: 90, h: 80 };    // very small phone
+  if (width < 640) return { w: 100, h: 90 };   // phone
+  if (width < 1024) return { w: 120, h: 105 }; // tablet
+  return { w: 140, h: 120 };                   // desktop
+};
+
+// Simple 2D helpers used for pinch-zoom math.
+const dist2 = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+const mid2 = (a: { x: number; y: number }, b: { x: number; y: number }) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+// Min/max zoom per spec ("ZOOM" section: 0.6x - 2.2x).
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 2.2;
+
+// Snap positions (percentage of viewport height) for the mobile bottom
+// sheets used by Terminal / WinBox / DHCP / Routing / Interfaces panels.
+const SHEET_SNAPS = [0.3, 0.65, 1];
+
+// Draggable bottom-sheet behaviour shared by RouterOSTerminal and WinBoxGUI
+// on phones. Handles: drag-to-resize between snap points, swipe-down-to-close,
+// and exposes the current height as a percentage of viewport height.
+const useBottomSheet = (onClose: () => void, initialSnapIndex: number = 1) => {
+  const [snapIndex, setSnapIndex] = useState(initialSnapIndex);
+  const [dragOffsetPx, setDragOffsetPx] = useState(0);
+  const dragStartY = useRef<number | null>(null);
+  const viewportH = useRef(typeof window !== 'undefined' ? window.innerHeight : 800);
+
+  const heightPct = SHEET_SNAPS[snapIndex];
+
+  const onHandlePointerDown = (e: React.PointerEvent) => {
+    dragStartY.current = e.clientY;
+    viewportH.current = window.innerHeight;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+  const onHandlePointerMove = (e: React.PointerEvent) => {
+    if (dragStartY.current === null) return;
+    setDragOffsetPx(e.clientY - dragStartY.current);
+  };
+  const onHandlePointerUp = () => {
+    if (dragStartY.current === null) return;
+    const deltaPct = dragOffsetPx / viewportH.current;
+    dragStartY.current = null;
+    setDragOffsetPx(0);
+
+    // Dragged down past ~18% of the screen with nothing left below → close.
+    if (deltaPct > 0.18 && snapIndex === 0) {
+      onClose();
+      return;
+    }
+    const nextRaw = heightPct - deltaPct;
+    // Snap to whichever of the 3 stops is closest.
+    let closest = 0;
+    let bestDiff = Infinity;
+    SHEET_SNAPS.forEach((snap, idx) => {
+      const diff = Math.abs(snap - nextRaw);
+      if (diff < bestDiff) { bestDiff = diff; closest = idx; }
+    });
+    setSnapIndex(closest);
+  };
+
+  return { heightPct, dragOffsetPx, onHandlePointerDown, onHandlePointerMove, onHandlePointerUp, snapIndex, setSnapIndex };
+};
+
 export interface NetworkInterface {
   name: string;
   disabled: boolean;
@@ -948,9 +1045,20 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const config = node.data.config;
 
+  // --- mobile UX additions ---
+  const { isPhone } = useViewport();
+  const sheet = useBottomSheet(onClose, 1); // opens at the 65% snap point
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [history]);
+
+  // Auto-focus the CLI input so a phone's keyboard pops up right away
+  // (spec: TERMINAL > "Auto focus").
+  useEffect(() => {
+    const t = window.setTimeout(() => inputRef.current?.focus(), 250);
+    return () => window.clearTimeout(t);
+  }, []);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -1008,30 +1116,50 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
   }[theme];
 
   return (
-    <div className={`w-full md:w-[520px] absolute md:relative right-0 h-full flex flex-col border-l shadow-2xl z-40 font-mono transition-colors ${themeClasses}`}>
+    <div
+      className={`w-full md:w-[520px] ${isPhone ? 'fixed inset-x-0 bottom-0 rounded-t-2xl' : 'absolute md:relative right-0 h-full'} flex flex-col border-l shadow-2xl z-40 font-mono transition-colors ${themeClasses}`}
+      style={isPhone ? {
+        height: `${sheet.heightPct * 100}vh`,
+        transform: `translateY(${sheet.dragOffsetPx}px)`,
+        transition: sheet.dragOffsetPx === 0 ? 'height 200ms ease, transform 150ms ease' : 'none',
+        paddingBottom: 'env(safe-area-inset-bottom)',
+      } : undefined}
+    >
+      {/* Mobile drag handle — drag to resize between 30/65/100% snaps, swipe down to close */}
+      {isPhone && (
+        <div
+          className="w-full flex justify-center py-2 shrink-0 cursor-grab active:cursor-grabbing touch-none"
+          onPointerDown={sheet.onHandlePointerDown}
+          onPointerMove={sheet.onHandlePointerMove}
+          onPointerUp={sheet.onHandlePointerUp}
+          onPointerCancel={sheet.onHandlePointerUp}
+        >
+          <div className="w-12 h-1.5 rounded-full bg-white/20" />
+        </div>
+      )}
       <div className="p-3 bg-slate-900/90 border-b border-white/10 flex justify-between items-center shrink-0">
-        <div className="flex items-center gap-2">
-          <Terminal size={18} className="text-cyan-400" />
-          <span className="font-bold text-white text-sm">[{config.user.name}@{config.identity}]</span>
-          <span className={`text-[10px] px-2 py-0.5 rounded uppercase font-bold ${config.powerState === 'on' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
+        <div className="flex items-center gap-2 min-w-0">
+          <Terminal size={18} className="text-cyan-400 shrink-0" />
+          <span className="font-bold text-white text-sm truncate">[{config.user.name}@{config.identity}]</span>
+          <span className={`text-[10px] px-2 py-0.5 rounded uppercase font-bold shrink-0 ${config.powerState === 'on' ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}`}>
             {config.powerState}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1 shrink-0">
           <button 
             onClick={() => setFontSize(s => s >= 18 ? 12 : s + 2)} 
-            className="p-1 hover:bg-white/10 rounded text-xs text-slate-400 hover:text-white"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded text-xs text-slate-400 hover:text-white"
           >
             {fontSize}px
           </button>
           <button 
             onClick={() => setTheme(t => t === 'routeros' ? 'matrix' : t === 'matrix' ? 'dark' : 'routeros')} 
-            className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded text-slate-400 hover:text-white"
           >
             <Eye size={16} />
           </button>
-          <button onClick={onClose} className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded text-slate-400 hover:text-white">
             <X size={18} />
           </button>
         </div>
@@ -1139,20 +1267,43 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState, on
     triggerDHCPLease(node.id, globalState, updateNode);
   };
 
+  // --- mobile UX additions ---
+  const { isPhone } = useViewport();
+  const sheet = useBottomSheet(onClose, 1);
+
   return (
-    <div className="w-full md:w-[480px] absolute md:relative right-0 bg-[#0A0F1D] border-l border-white/10 flex flex-col h-full z-40 font-sans">
+    <div
+      className={`w-full md:w-[480px] ${isPhone ? 'fixed inset-x-0 bottom-0 rounded-t-2xl' : 'absolute md:relative right-0 h-full'} bg-[#0A0F1D] border-l border-white/10 flex flex-col z-40 font-sans`}
+      style={isPhone ? {
+        height: `${sheet.heightPct * 100}vh`,
+        transform: `translateY(${sheet.dragOffsetPx}px)`,
+        transition: sheet.dragOffsetPx === 0 ? 'height 200ms ease, transform 150ms ease' : 'none',
+        paddingBottom: 'env(safe-area-inset-bottom)',
+      } : undefined}
+    >
+      {isPhone && (
+        <div
+          className="w-full flex justify-center py-2 shrink-0 cursor-grab active:cursor-grabbing touch-none"
+          onPointerDown={sheet.onHandlePointerDown}
+          onPointerMove={sheet.onHandlePointerMove}
+          onPointerUp={sheet.onHandlePointerUp}
+          onPointerCancel={sheet.onHandlePointerUp}
+        >
+          <div className="w-12 h-1.5 rounded-full bg-white/20" />
+        </div>
+      )}
       <div className="p-4 bg-gradient-to-r from-cyan-950/60 to-slate-900 border-b border-white/10 flex justify-between items-center shrink-0">
-        <div>
-          <h3 className="text-white font-bold text-base flex items-center gap-2">
-            <Sliders size={18} className="text-cyan-400" /> WinBox v7.11 - {config.identity}
+        <div className="min-w-0">
+          <h3 className="text-white font-bold text-base flex items-center gap-2 truncate">
+            <Sliders size={18} className="text-cyan-400 shrink-0" /> <span className="truncate">WinBox v7.11 - {config.identity}</span>
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">RouterOS GUI Control Center</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button 
             onClick={handlePowerToggle} 
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all shadow-md ${
+            className={`flex items-center gap-1.5 px-3 min-h-[44px] rounded-lg text-xs font-bold transition-all shadow-md ${
               config.powerState === 'on' 
                 ? 'bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30' 
                 : 'bg-green-500/20 text-green-400 border border-green-500/30 hover:bg-green-500/30'
@@ -1160,7 +1311,7 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState, on
           >
             <Power size={14} /> {config.powerState === 'on' ? 'OFF' : 'ON'}
           </button>
-          <button onClick={onClose} className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white ml-2">
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded text-slate-400 hover:text-white">
             <X size={18} />
           </button>
         </div>
@@ -1503,14 +1654,23 @@ const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNod
     onConnect(srcPort, tgtPort, cableType);
   };
 
+  const { isPhone } = useViewport();
+
   return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-[#0D1527] border border-cyan-500/30 rounded-2xl p-6 w-full max-w-[440px] shadow-2xl space-y-5">
+    <div className={`fixed inset-0 bg-black/70 backdrop-blur-sm flex z-50 ${isPhone ? '' : 'items-center justify-center p-4'}`}>
+      <div
+        className={
+          isPhone
+            ? 'bg-[#0D1527] w-full h-full flex flex-col space-y-5 p-6 overflow-y-auto'
+            : 'bg-[#0D1527] border border-cyan-500/30 rounded-2xl p-6 w-full max-w-[440px] shadow-2xl space-y-5'
+        }
+        style={isPhone ? { paddingTop: 'max(1.5rem, env(safe-area-inset-top))', paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))' } : undefined}
+      >
         <div className="flex justify-between items-center border-b border-white/10 pb-3">
           <h3 className="text-lg font-bold text-white flex items-center gap-2">
             <Link2 className="text-green-400" size={20} /> Patch Physical Cable
           </h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-white"><X size={20} /></button>
+          <button onClick={onClose} className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-400 hover:text-white"><X size={22} /></button>
         </div>
 
         {errorMsg && (
@@ -1561,13 +1721,13 @@ const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNod
           </div>
         </div>
 
-        <div className="flex gap-3 pt-2">
-          <button onClick={onClose} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors">
+        <div className={`flex gap-3 pt-2 ${isPhone ? 'mt-auto' : ''}`}>
+          <button onClick={onClose} className="flex-1 min-h-[48px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors">
             Cancel
           </button>
           <button 
             onClick={handleConnect} 
-            className="flex-1 py-2 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-white rounded-xl text-xs font-bold shadow-lg transition-colors"
+            className="flex-1 min-h-[48px] bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-white rounded-xl text-xs font-bold shadow-lg transition-colors"
           >
             Connect Cable
           </button>
@@ -1580,10 +1740,16 @@ const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNod
 interface TopologyNodeProps {
   node: NodeData;
   isSelected: boolean;
-  onSelect: (id: string, e: React.MouseEvent | React.PointerEvent, isClick?: boolean) => void;
+  onSelect: (id: string, e: React.PointerEvent, isClick?: boolean) => void;
   edges: EdgeData[];
   onConnectStart: (id: string) => void;
   isConnectingMode: boolean;
+  // --- mobile UX additions ---
+  nodeSize: { w: number; h: number };
+  isDragging: boolean;
+  boostSelectedScale: boolean; // true on small screens: selected node gets 1.2-1.4x scale
+  onLongPress: (id: string, x: number, y: number) => void;
+  onDoubleTap: (id: string) => void;
 }
 
 const TopologyNode = React.memo<TopologyNodeProps>(({ 
@@ -1591,42 +1757,105 @@ const TopologyNode = React.memo<TopologyNodeProps>(({
   isSelected, 
   onSelect, 
   onConnectStart, 
-  isConnectingMode 
+  isConnectingMode,
+  nodeSize,
+  isDragging,
+  boostSelectedScale,
+  onLongPress,
+  onDoubleTap,
 }) => {
   const device = DEVICE_TYPES[node.type.toUpperCase()] || DEVICE_TYPES.ROUTER;
   const Icon = device.icon;
   const config = node.data.config;
   const isPoweredOn = config.powerState === 'on';
 
+  // Refs for long-press / double-tap detection (Bugs 5 & 6). Kept local to
+  // the node so this logic doesn't leak into the parent's drag state.
+  const longPressTimer = useRef<number | null>(null);
+  const lastTapRef = useRef<number>(0);
+  const movedRef = useRef(false);
+
+  const clearLongPress = () => {
+    if (longPressTimer.current) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  };
+
+  // Selected-node scale: on phones the selected device gets a visible 1.2-1.4x
+  // boost (spec section 2) so the active device is easy to see/tap; other
+  // nodes stay at their normal scale. On larger screens we keep the original
+  // subtle 1.05x "focus" scale.
+  const selectedScaleClass = isSelected
+    ? (boostSelectedScale ? 'scale-[1.3]' : 'scale-105')
+    : '';
+
   return (
     <div
-      className={`absolute flex flex-col items-center justify-center p-3 rounded-2xl transition-all duration-200 
-        ${device.bg} backdrop-blur-md border 
-        ${isSelected ? 'border-cyan-400 shadow-[0_0_30px_rgba(0,229,255,0.4)] z-30 scale-105' : `${device.border} z-10`} 
+      className={`absolute flex flex-col items-center justify-center p-2 sm:p-3 rounded-2xl
+        ${isDragging ? '' : 'transition-transform transition-colors duration-200'}
+        ${device.bg} backdrop-blur-md border touch-none
+        ${isSelected ? `border-cyan-400 shadow-[0_0_30px_rgba(0,229,255,0.4)] z-30 ${selectedScaleClass}` : `${device.border} z-10`} 
         ${isConnectingMode ? 'cursor-crosshair ring-2 ring-green-400 animate-pulse' : 'cursor-grab active:cursor-grabbing'}`}
-      style={{ left: node.position.x, top: node.position.y, width: 140, height: 120, transform: 'translate(-50%, -50%)' }}
-      onPointerDown={(e) => { if (!isConnectingMode) onSelect(node.id, e); }}
-      onClick={(e) => {
-        e.stopPropagation();
-        if (isConnectingMode) onConnectStart(node.id);
-        else onSelect(node.id, e as unknown as React.PointerEvent, true);
+      style={{
+        left: node.position.x,
+        top: node.position.y,
+        width: nodeSize.w,
+        height: nodeSize.h,
+        transform: 'translate(-50%, -50%)',
+        touchAction: 'none', // Bug 1/4/8: never let the browser turn this into a scroll/pan gesture
+        willChange: isDragging ? 'left, top' : undefined,
       }}
+      // Bug 1/4/9: stopPropagation is the key fix — without it, a tap on the
+      // node's icon (an <svg>) bubbles up to the canvas' onPointerDown and
+      // was starting a *pan* at the same time a *drag* started.
+      onPointerDown={(e) => {
+        if (isConnectingMode) return;
+        e.stopPropagation();
+        movedRef.current = false;
+        // Pointer capture keeps sending move/up events to this element even
+        // if the finger slides off the (small, on phones) hitbox — this is
+        // what makes dragging reliable on Android.
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+
+        const now = Date.now();
+        const isDoubleTap = now - lastTapRef.current < 300;
+        lastTapRef.current = now;
+        if (isDoubleTap) {
+          clearLongPress();
+          onDoubleTap(node.id);
+          return;
+        }
+
+        longPressTimer.current = window.setTimeout(() => {
+          if (!movedRef.current) onLongPress(node.id, e.clientX, e.clientY);
+        }, 500);
+
+        onSelect(node.id, e);
+      }}
+      onPointerMove={() => { movedRef.current = true; clearLongPress(); }}
+      onPointerUp={() => {
+        clearLongPress();
+        if (isConnectingMode) onConnectStart(node.id);
+      }}
+      onPointerCancel={clearLongPress}
+      onContextMenu={(e) => e.preventDefault()} // avoid native long-press menu fighting ours
     >
       <div className={`absolute top-2 right-2 w-2.5 h-2.5 rounded-full ${
         isPoweredOn ? 'bg-green-400 shadow-[0_0_8px_#4ADE80]' : 'bg-red-500 shadow-[0_0_8px_#EF4444]'
       }`} />
 
-      <Icon size={40} className={`mb-1 ${device.color} ${isPoweredOn ? 'drop-shadow-[0_0_8px_rgba(255,255,255,0.3)]' : 'opacity-40'}`} strokeWidth={1.5} />
+      <Icon size={nodeSize.w < 110 ? 30 : 40} className={`mb-1 ${device.color} ${isPoweredOn ? 'drop-shadow-[0_0_8px_rgba(255,255,255,0.3)]' : 'opacity-40'}`} strokeWidth={1.5} />
       
-      <span className="text-xs font-bold text-slate-100 truncate w-full text-center">{config.identity}</span>
+      <span className="text-[10px] sm:text-xs font-bold text-slate-100 truncate w-full text-center">{config.identity}</span>
       
       <div className="flex flex-col w-full items-center mt-1">
         {config.ipAddresses?.length > 0 ? (
-          <span className="text-[9px] font-mono text-cyan-300 truncate w-full text-center bg-black/60 px-1.5 py-0.5 rounded border border-cyan-500/20">
+          <span className="text-[8px] sm:text-[9px] font-mono text-cyan-300 truncate w-full text-center bg-black/60 px-1.5 py-0.5 rounded border border-cyan-500/20">
             {config.ipAddresses[0].address}
           </span>
         ) : (
-          <span className="text-[9px] text-slate-500 italic">No IP Configured</span>
+          <span className="text-[8px] sm:text-[9px] text-slate-500 italic">No IP Configured</span>
         )}
       </div>
     </div>
@@ -1752,25 +1981,63 @@ export default function App() {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // --- Mobile UX additions -------------------------------------------------
+  const viewport = useViewport();
+  const nodeSize = useMemo(() => getNodeSize(viewport.width), [viewport.width]);
+
+  // Long-press context menu (Bug 6: Terminal / WinBox / Delete / Duplicate / Reset)
+  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+
+  // Active pointers on the canvas, used to detect a two-finger pinch so pinch
+  // zoom and single-finger pan/drag never fight each other (Bug 4/8).
+  const activePointers = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; scale: number; pan: { x: number; y: number }; mid: { x: number; y: number } } | null>(null);
+  // -------------------------------------------------------------------------
+
   useEffect(() => {
     // Feature 1: Auto Save
     localStorage.setItem('mikrolab_nodes', JSON.stringify(nodes));
     localStorage.setItem('mikrolab_edges', JSON.stringify(edges));
   }, [nodes, edges]);
 
-  const handleNodePointerDown = useCallback((id: string, e: React.MouseEvent | React.PointerEvent, isClick?: boolean) => {
+  const handleNodePointerDown = useCallback((id: string, e: React.PointerEvent) => {
     if (connectSource) return;
-    if (!isClick && canvasRef.current) {
+    if (canvasRef.current) {
       const node = nodes.find(n => n.id === id);
       if (!node) return;
       const rect = canvasRef.current.getBoundingClientRect();
+      // Bug 3: always derive the drag offset from the *transformed* (pan+scale)
+      // coordinate space so dragging stays accurate at any zoom level and
+      // never jumps/offsets once you start moving.
       const offsetX = (e.clientX - rect.left - pan.x) / scale - node.position.x;
       const offsetY = (e.clientY - rect.top - pan.y) / scale - node.position.y;
       setDraggingNode({ id, offsetX, offsetY });
     }
     setSelectedId(id);
     setResetConfirmTarget(null);
+    setContextMenu(null);
   }, [connectSource, nodes, pan, scale]);
+
+  // Bug 6: long-press opens a context menu instead of jumping straight into
+  // a config panel.
+  const handleNodeLongPress = useCallback((id: string, x: number, y: number) => {
+    setDraggingNode(null); // a long-press is a "hold", not a drag
+    setSelectedId(id);
+    setContextMenu({ id, x, y });
+  }, []);
+
+  // Bug 5: double-tap centers the camera on the selected node.
+  const handleNodeDoubleTap = useCallback((id: string) => {
+    const node = nodes.find(n => n.id === id);
+    if (!node || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    setSelectedId(id);
+    setScale(s => Math.min(MAX_ZOOM, Math.max(1.2, s)));
+    setPan(() => ({
+      x: rect.width / 2 - node.position.x * (scale < 1.2 ? 1.2 : scale),
+      y: rect.height / 2 - node.position.y * (scale < 1.2 ? 1.2 : scale),
+    }));
+  }, [nodes, scale]);
 
   const handlePointerMove = useCallback((e: PointerEvent) => {
     if (draggingNode && canvasRef.current) {
@@ -1800,16 +2067,67 @@ export default function App() {
     };
   }, [handlePointerMove, handlePointerUp]);
 
+  // Bug 4/9: only start a canvas pan when the pointer actually went down on
+  // the canvas element itself (e.target === e.currentTarget). Previously a
+  // `tagName === 'svg'` fallback meant tapping any icon — including icons
+  // inside toolbar/zoom buttons — could also trigger a pan.
   const handleCanvasPointerDown = (e: React.PointerEvent) => {
-    if (e.target === canvasRef.current || (e.target as HTMLElement).tagName === 'svg') {
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.current.size === 2) {
+      // Second finger just landed — this is the start of a pinch, not a pan.
+      setIsPanning(false);
+      setDraggingNode(null);
+      const pts = Array.from(activePointers.current.values());
+      pinchStartRef.current = {
+        dist: dist2(pts[0], pts[1]),
+        scale,
+        pan,
+        mid: mid2(pts[0], pts[1]),
+      };
+      return;
+    }
+
+    if (e.target === e.currentTarget) {
       setSelectedId(null);
       setResetConfirmTarget(null);
+      setContextMenu(null);
       setIsPanning(true);
       setPanStart({
         x: e.clientX - pan.x,
         y: e.clientY - pan.y
       });
     }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent) => {
+    if (!activePointers.current.has(e.pointerId)) return;
+    activePointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.current.size === 2 && pinchStartRef.current && canvasRef.current) {
+      // Bug 3/8: pinch-zoom while keeping the pinch midpoint anchored, and
+      // dragging keeps working normally once you're back to one finger.
+      const pts = Array.from(activePointers.current.values());
+      const newDist = dist2(pts[0], pts[1]);
+      const { dist, scale: startScale, pan: startPan, mid } = pinchStartRef.current;
+      const rawScale = startScale * (newDist / dist);
+      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, rawScale));
+
+      const rect = canvasRef.current.getBoundingClientRect();
+      const focalX = mid.x - rect.left;
+      const focalY = mid.y - rect.top;
+      // Keep the point under the pinch stationary on screen while scaling.
+      const worldX = (focalX - startPan.x) / startScale;
+      const worldY = (focalY - startPan.y) / startScale;
+
+      setScale(nextScale);
+      setPan({ x: focalX - worldX * nextScale, y: focalY - worldY * nextScale });
+    }
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent) => {
+    activePointers.current.delete(e.pointerId);
+    if (activePointers.current.size < 2) pinchStartRef.current = null;
   };
 
   const addNode = useCallback((type: string) => {
@@ -1959,10 +2277,16 @@ export default function App() {
   const selectedNode = useMemo(() => nodes.find(n => n.id === selectedId), [nodes, selectedId]);
 
   return (
-    <div className="flex flex-col md:flex-row h-screen w-full bg-[#050811] font-sans text-slate-300 overflow-hidden select-none touch-none">
+    <div
+      className="flex flex-col md:flex-row h-screen w-full bg-[#050811] font-sans text-slate-300 overflow-hidden select-none"
+      style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}
+    >
       
       {/* Sidebar / Bottom Bar */}
-      <div className="w-full h-20 md:w-20 md:h-full bg-[#0A101D]/90 backdrop-blur-xl border-t md:border-r md:border-t-0 border-white/5 flex md:flex-col items-center p-2 md:py-6 md:gap-6 z-20 shadow-2xl overflow-x-auto order-last md:order-first shrink-0">
+      <div
+        className="w-full h-20 md:w-20 md:h-full bg-[#0A101D]/90 backdrop-blur-xl border-t md:border-r md:border-t-0 border-white/5 flex md:flex-col items-center p-2 md:py-6 md:gap-6 z-20 shadow-2xl overflow-x-auto order-last md:order-first shrink-0"
+        style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
+      >
         <div className="hidden md:flex w-12 h-12 bg-gradient-to-br from-cyan-500 to-blue-600 rounded-2xl items-center justify-center text-white shadow-[0_0_20px_rgba(0,229,255,0.4)] shrink-0">
           <Activity size={26} strokeWidth={2.5} />
         </div>
@@ -1989,7 +2313,10 @@ export default function App() {
       {/* Main Area */}
       <div className="flex-1 flex flex-col relative overflow-hidden order-first md:order-last">
         {/* Header Navigation */}
-        <div className="h-14 md:h-16 border-b border-white/5 bg-[#0A101D]/80 backdrop-blur-md flex items-center justify-between px-4 md:px-8 z-20 shrink-0">
+        <div
+          className="h-14 md:h-16 border-b border-white/5 bg-[#0A101D]/80 backdrop-blur-md flex items-center justify-between px-4 md:px-8 z-20 shrink-0"
+          style={{ paddingTop: 'env(safe-area-inset-top)' }}
+        >
           <div className="flex items-center gap-3 md:gap-4">
             <h1 className="text-lg md:text-xl font-bold text-white tracking-wide flex items-center gap-2">
               MikroLab <span className="hidden md:inline text-cyan-400 font-light">by KazuDev</span>
@@ -1998,7 +2325,7 @@ export default function App() {
             <div className="relative group ml-2">
               <button 
                 onClick={() => setFileMenuOpen(!fileMenuOpen)} 
-                className="flex items-center gap-1.5 px-3 py-1 text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white rounded-lg border border-slate-700 transition-colors"
+                className="flex items-center gap-1.5 px-3 min-h-[44px] text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white rounded-lg border border-slate-700 transition-colors"
               >
                 File <ChevronRight size={12} className={fileMenuOpen ? "rotate-90 transition-transform" : "transition-transform"}/>
               </button>
@@ -2034,13 +2361,15 @@ export default function App() {
         {/* Canvas Workspace */}
         <div
           ref={canvasRef}
-          className="flex-1 relative overflow-hidden bg-[#050811] cursor-grab active:cursor-grabbing"
+          className="flex-1 relative overflow-hidden bg-[#050811] cursor-grab active:cursor-grabbing touch-none"
           onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={handleCanvasPointerUp}
+          onPointerCancel={handleCanvasPointerUp}
           onWheel={(e) => {
-            if (e.ctrlKey) {
-              e.preventDefault();
-              setScale(s => Math.min(Math.max(0.5, s - e.deltaY * 0.002), 2));
-            }
+            // Desktop mouse-wheel zoom (spec: "Use wheel on desktop").
+            e.preventDefault();
+            setScale(s => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, s - e.deltaY * 0.002)));
           }}
           style={{
             backgroundImage: `radial-gradient(circle, rgba(0, 229, 255, 0.08) 1.5px, transparent 1.5px)`,
@@ -2048,11 +2377,15 @@ export default function App() {
             backgroundPosition: `${pan.x}px ${pan.y}px`
           }}
         >
-          {/* Zoom Controls */}
-          <div className="absolute top-4 right-4 flex flex-col gap-1 bg-slate-900/80 p-1 rounded-xl border border-white/10 z-30 shadow-lg">
-            <button onClick={() => setScale(s => Math.min(2, s + 0.1))} className="p-1.5 hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><ZoomIn size={16} /></button>
-            <button onClick={() => { setScale(1); setPan({x: 0, y: 0}); }} className="p-1.5 hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><Move size={16} /></button>
-            <button onClick={() => setScale(s => Math.max(0.5, s - 0.1))} className="p-1.5 hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><ZoomOut size={16} /></button>
+          {/* Zoom Controls — pointerDown stopPropagation so tapping these
+              never bubbles into the canvas' own pan handler (Bug 9). */}
+          <div
+            className="absolute top-4 right-4 flex flex-col gap-1 bg-slate-900/80 p-1 rounded-xl border border-white/10 z-30 shadow-lg"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button onClick={() => setScale(s => Math.min(MAX_ZOOM, s + 0.1))} className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><ZoomIn size={18} /></button>
+            <button onClick={() => { setScale(1); setPan({x: 0, y: 0}); }} className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><Move size={18} /></button>
+            <button onClick={() => setScale(s => Math.max(MIN_ZOOM, s - 0.1))} className="min-w-[44px] min-h-[44px] flex items-center justify-center hover:bg-white/10 rounded-lg text-slate-300 hover:text-white"><ZoomOut size={18} /></button>
           </div>
 
           {/* Transformed Layer for Zoom/Pan */}
@@ -2078,18 +2411,85 @@ export default function App() {
                   edges={edges}
                   isConnectingMode={connectSource !== null && connectSource !== node.id}
                   onConnectStart={handleConnectStart}
+                  nodeSize={nodeSize}
+                  isDragging={draggingNode?.id === node.id}
+                  boostSelectedScale={viewport.isPhone}
+                  onLongPress={handleNodeLongPress}
+                  onDoubleTap={handleNodeDoubleTap}
                 />
               ))}
             </div>
           </div>
 
+          {/* Long-press context menu (Bug 6) */}
+          {contextMenu && (() => {
+            const menuNode = nodes.find(n => n.id === contextMenu.id);
+            if (!menuNode) return null;
+            const clampedX = Math.min(Math.max(contextMenu.x, 90), viewport.width - 90);
+            const clampedY = Math.min(Math.max(contextMenu.y, 60), viewport.height - 220);
+            return (
+              <>
+                <div className="fixed inset-0 z-40" onPointerDown={() => setContextMenu(null)} />
+                <div
+                  className="fixed z-50 w-44 bg-[#0D1527] border border-cyan-500/30 rounded-2xl shadow-2xl py-1.5 overflow-hidden"
+                  style={{ left: clampedX - 88, top: clampedY }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <p className="px-3 py-1.5 text-[10px] font-bold text-slate-500 uppercase tracking-wide truncate">{menuNode.data.config.identity}</p>
+                  <button onClick={() => { setPanelMode('terminal'); setContextMenu(null); }} className="w-full min-h-[48px] flex items-center gap-2 px-3 text-sm font-medium text-slate-200 hover:bg-cyan-500/20 hover:text-cyan-300">
+                    <Terminal size={16} /> Terminal
+                  </button>
+                  <button onClick={() => { setPanelMode('winbox'); setContextMenu(null); }} className="w-full min-h-[48px] flex items-center gap-2 px-3 text-sm font-medium text-slate-200 hover:bg-cyan-500/20 hover:text-cyan-300">
+                    <Sliders size={16} /> WinBox
+                  </button>
+                  <button
+                    onClick={() => {
+                      const src = nodes.find(n => n.id === contextMenu.id);
+                      if (src) {
+                        const dupId = `node-${Date.now()}`;
+                        setNodes(prev => [...prev, {
+                          ...src,
+                          id: dupId,
+                          position: { x: src.position.x + 40, y: src.position.y + 40 },
+                          data: { config: { ...JSON.parse(JSON.stringify(src.data.config)), identity: `${src.data.config.identity}-copy` } },
+                        }]);
+                        setSelectedId(dupId);
+                      }
+                      setContextMenu(null);
+                    }}
+                    className="w-full min-h-[48px] flex items-center gap-2 px-3 text-sm font-medium text-slate-200 hover:bg-cyan-500/20 hover:text-cyan-300"
+                  >
+                    <Copy size={16} /> Duplicate
+                  </button>
+                  <button onClick={() => { setResetConfirmTarget(contextMenu.id); setContextMenu(null); }} className="w-full min-h-[48px] flex items-center gap-2 px-3 text-sm font-medium text-amber-400 hover:bg-amber-500/20">
+                    <RotateCcw size={16} /> Reset
+                  </button>
+                  <button
+                    onClick={() => {
+                      setSelectedId(contextMenu.id);
+                      setContextMenu(null);
+                      deleteSelected();
+                    }}
+                    className="w-full min-h-[48px] flex items-center gap-2 px-3 text-sm font-medium text-red-400 hover:bg-red-500/20"
+                  >
+                    <Trash2 size={16} /> Delete
+                  </button>
+                </div>
+              </>
+            );
+          })()}
+
           {/* Device Action Toolbar */}
-          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-[#0A101D]/90 backdrop-blur-xl border border-white/10 p-2 rounded-2xl flex flex-wrap justify-center items-center gap-3 shadow-2xl z-30 max-w-[90vw]">
+          <div
+            className="absolute left-1/2 -translate-x-1/2 bg-[#0A101D]/90 backdrop-blur-xl border border-white/10 p-2 rounded-2xl flex flex-wrap justify-center items-center gap-3 shadow-2xl z-30 max-w-[90vw]"
+            style={{ bottom: 'max(1.5rem, calc(env(safe-area-inset-bottom) + 0.75rem))' }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             {connectSource ? (
-              <div className="flex items-center gap-3 px-5 py-1.5 text-xs text-green-400 font-medium whitespace-nowrap">
+              <div className="flex items-center gap-3 px-5 min-h-[44px] text-xs text-green-400 font-medium whitespace-nowrap">
                 <Link2 size={16} className="animate-pulse shrink-0" />
                 Select destination to patch...
-                <button onClick={() => setConnectSource(null)} className="ml-3 p-1 rounded-md hover:bg-white/10 text-slate-400 hover:text-white">
+                <button onClick={() => setConnectSource(null)} className="ml-3 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-md hover:bg-white/10 text-slate-400 hover:text-white">
                   <X size={16} />
                 </button>
               </div>
@@ -2098,7 +2498,7 @@ export default function App() {
                 <div className="flex bg-black/40 p-1 rounded-xl border border-white/5">
                   <button
                     onClick={() => setPanelMode('terminal')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    className={`px-3 min-h-[44px] rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
                       panelMode === 'terminal' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/30' : 'text-slate-400'
                     }`}
                   >
@@ -2106,7 +2506,7 @@ export default function App() {
                   </button>
                   <button
                     onClick={() => setPanelMode('winbox')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                    className={`px-3 min-h-[44px] rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
                       panelMode === 'winbox' ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/30' : 'text-slate-400'
                     }`}
                   >
@@ -2118,7 +2518,7 @@ export default function App() {
 
                 <button
                   onClick={() => selectedId && handleConnectStart(selectedId)}
-                  className="px-4 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-bold bg-green-500/20 hover:bg-green-500/30 text-green-400 border border-green-500/30 transition-colors whitespace-nowrap"
+                  className="px-4 min-h-[44px] rounded-xl flex items-center gap-1.5 text-xs font-bold bg-green-500/20 hover:bg-green-500/30 text-green-400 border border-green-500/30 transition-colors whitespace-nowrap"
                 >
                   <Link2 size={14} /> Patch
                 </button>
@@ -2126,13 +2526,13 @@ export default function App() {
                 {resetConfirmTarget === selectedNode.id ? (
                   <div className="flex bg-red-900/50 p-1 rounded-xl items-center border border-red-500/30">
                     <span className="text-xs text-white mx-2 font-medium">Wipe Config?</span>
-                    <button onClick={() => resetNodeConfig(selectedNode.id)} className="px-2 py-1 text-xs text-white bg-red-500 hover:bg-red-600 rounded mr-1">Yes</button>
-                    <button onClick={() => setResetConfirmTarget(null)} className="px-2 py-1 text-xs text-slate-300 hover:bg-slate-700 rounded">No</button>
+                    <button onClick={() => resetNodeConfig(selectedNode.id)} className="px-2 min-h-[40px] text-xs text-white bg-red-500 hover:bg-red-600 rounded mr-1">Yes</button>
+                    <button onClick={() => setResetConfirmTarget(null)} className="px-2 min-h-[40px] text-xs text-slate-300 hover:bg-slate-700 rounded">No</button>
                   </div>
                 ) : (
                   <button
                     onClick={() => setResetConfirmTarget(selectedNode.id)}
-                    className="px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-bold text-amber-400 hover:bg-amber-500/20 transition-colors"
+                    className="px-3 min-h-[44px] rounded-xl flex items-center gap-1.5 text-xs font-bold text-amber-400 hover:bg-amber-500/20 transition-colors"
                   >
                     <RotateCcw size={14} /> Reset
                   </button>
@@ -2140,7 +2540,7 @@ export default function App() {
 
                 <button
                   onClick={deleteSelected}
-                  className="px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs font-bold text-red-400 hover:bg-red-500/20 transition-colors"
+                  className="px-3 min-h-[44px] rounded-xl flex items-center gap-1.5 text-xs font-bold text-red-400 hover:bg-red-500/20 transition-colors"
                 >
                   <Trash2 size={14} /> Del
                 </button>
