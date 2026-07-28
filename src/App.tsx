@@ -112,6 +112,7 @@ export interface EdgeData {
   targetId: string;
   sourcePort: string;
   targetPort: string;
+  cableType: string;
 }
 
 export interface AppState {
@@ -198,7 +199,7 @@ const DEVICE_TYPES: Record<string, DeviceTypeDefinition> = {
     color: 'text-amber-400', 
     border: 'border-amber-500/50', 
     bg: 'bg-amber-500/10', 
-    interfaces: ['ether1', 'ether2'] 
+    interfaces: ['ether1', 'ether2', 'sfp1'] 
   },
   CLOUD: { 
     id: 'cloud', 
@@ -210,6 +211,19 @@ const DEVICE_TYPES: Record<string, DeviceTypeDefinition> = {
     interfaces: ['ether1'] 
   }
 };
+
+const CABLE_TYPES = [
+  'RJ45 Straight Through',
+  'RJ45 Cross Over',
+  'Fiber LC-LC',
+  'Fiber SC-SC',
+  'SFP DAC',
+  'Coaxial',
+  'Console Cable',
+  'Serial DCE',
+  'Serial DTE',
+  'USB'
+];
 
 const BOOT_SEQUENCE: string[] = [
   "Powering on hardware components...",
@@ -246,9 +260,7 @@ const createDefaultConfig = (type: string, id: string): DeviceConfig => {
     })),
     ipAddresses: [],
     routes: [],
-    dhcpServers: [
-      { id: 'dhcp-1', name: 'dhcp1', interface: 'ether1', pool: 'dhcp-pool1', disabled: true }
-    ],
+    dhcpServers: [],
     dhcpPools: [
       { id: 'pool-1', name: 'dhcp-pool1', ranges: '192.168.88.10-192.168.88.100' }
     ],
@@ -270,7 +282,9 @@ const createDefaultConfig = (type: string, id: string): DeviceConfig => {
 const parseCIDR = (cidrString: string): { ip: string; mask: number } => {
   if (!cidrString || !cidrString.includes('/')) return { ip: cidrString || '0.0.0.0', mask: 32 };
   const [ip, maskStr] = cidrString.split('/');
-  return { ip: ip.trim(), mask: parseInt(maskStr, 10) || 32 };
+  const parsedMask = parseInt(maskStr, 10);
+  const finalMask = (isNaN(parsedMask) || parsedMask < 0 || parsedMask > 32) ? 32 : parsedMask;
+  return { ip: ip.trim(), mask: finalMask };
 };
 
 const ipToLong = (ip: string): number => {
@@ -365,7 +379,6 @@ const resolveRoutePath = (
     hopIndex: trace.length + 1 
   });
 
-  // 1. Direct interface match check
   const localMatch = config.ipAddresses.find(ip => !ip.disabled && ip.address.split('/')[0] === targetIp);
   if (localMatch) {
     const iface = config.interfaces.find(i => i.name === localMatch.interface);
@@ -375,7 +388,6 @@ const resolveRoutePath = (
     return { success: true, trace, hops: trace.length };
   }
 
-  // 2. Build routing table (Connected + Static + DHCP Dynamic routes)
   interface ActiveRoute {
     dstAddress: string;
     gateway: string | null;
@@ -418,7 +430,7 @@ const resolveRoutePath = (
   let exitInterface = bestRoute.interface;
   
   if (bestRoute.type === 'connected') {
-    // Connected route, outbound interface is known
+    // Known exit interface
   } else if (bestRoute.gateway) {
     const gwRoute = routingTable.find(r => r.type === 'connected' && isIpInSubnet(bestRoute!.gateway!, r.dstAddress));
     if (!gwRoute) {
@@ -432,7 +444,6 @@ const resolveRoutePath = (
     return { success: false, reason: `Outbound interface ${exitInterface} is disabled on ${config.identity}`, trace, hops: trace.length };
   }
 
-  // 3. Cable link traversal
   const neighbors = getConnectedNeighbors(deviceId, state);
   const link = neighbors.find(n => n.localPort === exitInterface);
 
@@ -450,7 +461,6 @@ const resolveRoutePath = (
     return { success: false, reason: `Remote interface ${link.remotePort} on ${nextDevice.data.config.identity} is disabled`, trace, hops: trace.length };
   }
 
-  // Subnet validation check for direct link
   const localIpObj = config.ipAddresses.find(i => i.interface === exitInterface && !i.disabled);
   const remoteIpObj = nextDevice.data.config.ipAddresses.find(i => i.interface === link.remotePort && !i.disabled);
 
@@ -512,6 +522,8 @@ const triggerDHCPLease = (clientNodeId: string, state: AppState, updateNode: (id
   const clientConfig = clientNode.data.config;
   const dhcpIface = clientConfig.dhcpClient?.interface || 'ether1';
 
+  if (clientConfig.dhcpClient?.status === 'bound') return true;
+
   const neighbors = getConnectedNeighbors(clientNodeId, state);
   const link = neighbors.find(n => n.localPort === dhcpIface);
 
@@ -525,7 +537,6 @@ const triggerDHCPLease = (clientNodeId: string, state: AppState, updateNode: (id
 
   if (!activeDhcpServer) return false;
 
-  const pool = serverConfig.dhcpPools.find(p => p.name === activeDhcpServer.pool);
   const serverIpObj = serverConfig.ipAddresses.find(ip => ip.interface === activeDhcpServer.interface && !ip.disabled);
 
   if (!serverIpObj) return false;
@@ -533,7 +544,6 @@ const triggerDHCPLease = (clientNodeId: string, state: AppState, updateNode: (id
   const baseNetwork = getNetworkAddress(serverIpObj.address);
   const cidrMask = parseCIDR(serverIpObj.address).mask;
 
-  // Generate leased dynamic IP
   const serverIpNum = ipToLong(serverIpObj.address.split('/')[0]);
   const assignedIpNum = serverIpNum + 10;
   const leasedIp = `${longToIp(assignedIpNum)}/${cidrMask}`;
@@ -581,48 +591,18 @@ const triggerDHCPLease = (clientNodeId: string, state: AppState, updateNode: (id
 
 const tokenizeCommand = (cmd: string): string[] => cmd.trim().split(/\s+/).filter(t => t.length > 0);
 
-const levenshtein = (a: string, b: string): number => {
-  const matrix: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [i]);
-  for (let j = 1; j <= b.length; j++) matrix[0][j] = j;
-  for (let i = 1; i <= a.length; i++) {
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      matrix[i][j] = Math.min(
-        matrix[i - 1][j] + 1,
-        matrix[i][j - 1] + 1,
-        matrix[i - 1][j - 1] + cost
-      );
-    }
-  }
-  return matrix[a.length][b.length];
-};
-
-const findClosestCommand = (word: string, candidates: string[]): string | null => {
-  if (!word || candidates.length === 0) return null;
-  let closest: string | null = null;
-  let minDistance = 99;
-
-  candidates.forEach(cand => {
-    const dist = levenshtein(word.toLowerCase(), cand.toLowerCase());
-    if (dist < minDistance && dist <= 3) {
-      minDistance = dist;
-      closest = cand;
-    }
-  });
-  return closest;
-};
-
 const executeRouterOSCommand = (
   cmdStr: string, 
   node: NodeData, 
   globalState: AppState
-): { config: DeviceConfig; output: string; error: string | null } => {
+): { config: DeviceConfig; output: string; error: string | null; modified: boolean } => {
   const config: DeviceConfig = JSON.parse(JSON.stringify(node.data.config));
   const tokens = tokenizeCommand(cmdStr);
   let output = '';
   let error: string | null = null;
+  let modified = false;
 
-  if (tokens.length === 0) return { config, output, error };
+  if (tokens.length === 0) return { config, output, error, modified };
 
   const getArg = (key: string): string | null => {
     const found = tokens.find(t => t.startsWith(`${key}=`));
@@ -632,7 +612,6 @@ const executeRouterOSCommand = (
   try {
     const rawCmd = cmdStr.trim();
 
-    // 1. Contextual Help System (?)
     if (rawCmd.endsWith('?') || tokens.includes('?')) {
       output = `RouterOS v7 Syntax Context Help:\n`;
       output += `  /system identity set name=<name>               - Set device identity name\n`;
@@ -647,19 +626,12 @@ const executeRouterOSCommand = (
       output += `  /tool ping <ip>                                - Send ICMP echo requests\n`;
       output += `  /tool traceroute <ip>                          - Trace network route hops\n`;
       output += `  /export                                        - Export active configuration script\n`;
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // 2. Tool Ping Command
     if (tokens[0] === 'ping' || tokens[0] === '/tool ping' || (tokens[0] === '/tool' && tokens[1] === 'ping')) {
       const target = tokens[tokens[0] === '/tool' ? 2 : 1];
-      if (!target) {
-        throw new Error(
-          "ERROR: Command incomplete.\n" +
-          "Expected target IP address.\n" +
-          "Syntax: /tool ping <192.168.1.1>"
-        );
-      }
+      if (!target) throw new Error("ERROR: Command incomplete.\nExpected target IP address.\nSyntax: /tool ping <192.168.1.1>");
 
       const pingRes = simulatePing(node.id, target, globalState);
       if (pingRes.success) {
@@ -672,15 +644,12 @@ const executeRouterOSCommand = (
         output += `    0 ${target.padEnd(40)} timeout (${pingRes.reason?.toLowerCase()})\n`;
         output += `    sent=1 received=0 packet-loss=100%`;
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // 3. Tool Traceroute
     if (tokens[0] === 'traceroute' || tokens[0] === '/tool traceroute' || (tokens[0] === '/tool' && tokens[1] === 'traceroute')) {
       const target = tokens[tokens[0] === '/tool' ? 2 : 1];
-      if (!target) {
-        throw new Error("ERROR: Target address missing.\nSyntax: /tool traceroute <10.0.0.1>");
-      }
+      if (!target) throw new Error("ERROR: Target address missing.\nSyntax: /tool traceroute <10.0.0.1>");
 
       const pathRes = resolveRoutePath(node.id, target, globalState, new Set<string>(), []);
       output = `# ADDRESS                                    LOSS SENT    LAST     AVG    BEST   WORST\n`;
@@ -689,13 +658,10 @@ const executeRouterOSCommand = (
         output += `${(idx + 1).toString().padStart(2)} ${step.identity.padEnd(40)}   0%    1   ${(idx + 1) * 3}ms   ${(idx + 1) * 3}ms ${(idx + 1) * 3}ms ${(idx + 1) * 3}ms\n`;
       });
 
-      if (!pathRes.success) {
-        output += `   * * * (${pathRes.reason})\n`;
-      }
-      return { config, output, error };
+      if (!pathRes.success) output += `   * * * (${pathRes.reason})\n`;
+      return { config, output, error, modified };
     }
 
-    // 4. Configuration Export
     if (tokens[0] === 'export' || tokens[0] === '/export') {
       output = `# RouterOS v7.11 Script Export - Generated by MikroLab by KazuDev\n`;
       output += `/system identity set name="${config.identity}"\n`;
@@ -712,27 +678,24 @@ const executeRouterOSCommand = (
       config.dhcpServers.forEach(s => {
         if (!s.disabled) output += `/ip dhcp-server add name=${s.name} interface=${s.interface} address-pool=${s.pool}\n`;
       });
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
     const fullCmd = tokens.join(' ').toLowerCase();
 
-    // SYSTEM IDENTITY COMMANDS
     if (fullCmd.startsWith('/system identity') || fullCmd.startsWith('system identity')) {
       if (tokens.includes('set')) {
         const name = getArg('name');
-        if (!name) {
-          throw new Error("ERROR: Command incomplete.\nExpected: /system identity set name=<identity-name>");
-        }
+        if (!name) throw new Error("ERROR: Command incomplete.\nExpected: /system identity set name=<identity-name>");
         config.identity = name;
+        modified = true;
         output = `Identity updated to "${name}"`;
       } else {
         output = `name: "${config.identity}"`;
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // INTERFACE COMMANDS
     if (fullCmd.startsWith('/interface') || fullCmd.startsWith('interface')) {
       if (tokens.includes('print')) {
         output = `Flags: R - RUNNING; X - DISABLED\n #    NAME                   TYPE       ACTUAL-MAC         COMMENT\n`;
@@ -744,56 +707,41 @@ const executeRouterOSCommand = (
         const setIdx = tokens.indexOf('set');
         const targetName = tokens[setIdx + 1];
         const iface = config.interfaces.find(i => i.name === targetName);
-        if (!iface) {
-          throw new Error(`ERROR: Interface '${targetName}' not found on this device.`);
-        }
+        if (!iface) throw new Error(`ERROR: Interface '${targetName}' not found on this device.`);
 
         const disabledArg = getArg('disabled');
         const commentArg = getArg('comment');
 
         if (disabledArg !== null) iface.disabled = (disabledArg === 'yes');
         if (commentArg !== null) iface.comment = commentArg;
+        modified = true;
         output = `Interface '${targetName}' updated successfully.`;
       } else {
         throw new Error("ERROR: Command incomplete.\nExpected: /interface print OR /interface set <name> disabled=yes|no");
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // IP ADDRESS COMMANDS
     if (fullCmd.startsWith('/ip address') || fullCmd.startsWith('ip address') || fullCmd.startsWith('ip add')) {
       if (tokens.includes('add') || tokens[1] === 'add') {
         const address = getArg('address');
         const iface = getArg('interface');
 
-        if (!address) {
-          throw new Error(
-            "ERROR: Command incomplete.\n" +
-            "Expected:\n" +
-            "  ip address add address=x.x.x.x/prefix interface=name\n" +
-            "Missing parameter: address="
-          );
+        if (!address || !address.includes('/')) {
+          throw new Error("ERROR: Invalid IP address subnet notation.\nSubnet prefix mask is required.\nExample: address=192.168.1.1/24");
         }
-
-        if (!address.includes('/')) {
-          throw new Error(
-            "ERROR: Invalid IP address subnet notation.\n" +
-            "Subnet prefix mask is required.\n" +
-            "Example: address=192.168.1.1/24"
-          );
-        }
-
         if (!iface) {
-          throw new Error(
-            "ERROR: Command incomplete.\n" +
-            "Expected parameter: interface=<name>\n" +
-            "Example: interface=ether1"
-          );
+          throw new Error("ERROR: Command incomplete.\nExpected parameter: interface=<name>");
         }
-
+        
         const targetIface = config.interfaces.find(i => i.name === iface);
-        if (!targetIface) {
-          throw new Error(`ERROR: Interface '${iface}' does not exist on device.`);
+        if (!targetIface) throw new Error(`ERROR: Interface '${iface}' does not exist on device.`);
+
+        const allowedIndependent = ['vlan', 'bridge', 'loopback', 'tunnel'];
+        const isIndependent = allowedIndependent.some(pre => iface.toLowerCase().startsWith(pre));
+
+        if (!isIndependent && config.ipAddresses.some(ip => ip.interface === iface)) {
+          throw new Error(`ERROR: logical interface '${iface}' already has an IP Address configured. RouterOS rule: One IP per logical interface.`);
         }
 
         config.ipAddresses.push({
@@ -803,6 +751,7 @@ const executeRouterOSCommand = (
           interface: iface,
           disabled: false
         });
+        modified = true;
         output = `IP address ${address} added to ${iface}`;
       } else if (tokens.includes('print')) {
         output = `Flags: X - DISABLED, D - DYNAMIC\n #   ADDRESS            NETWORK         INTERFACE\n`;
@@ -813,41 +762,25 @@ const executeRouterOSCommand = (
         if (config.ipAddresses.length === 0) output += ` (no IP addresses configured)`;
       } else if (tokens.includes('remove')) {
         const num = parseInt(tokens[tokens.indexOf('remove') + 1], 10);
-        if (isNaN(num) || !config.ipAddresses[num]) {
-          throw new Error("ERROR: Invalid item index specified for remove.");
-        }
+        if (isNaN(num) || !config.ipAddresses[num]) throw new Error("ERROR: Invalid item index specified for remove.");
         config.ipAddresses.splice(num, 1);
+        modified = true;
         output = `IP Address index ${num} removed.`;
       } else {
-        throw new Error(
-          "ERROR: Command incomplete.\n" +
-          "Expected format: /ip address add address=<ip/mask> interface=<name>"
-        );
+        throw new Error("ERROR: Command incomplete.\nExpected format: /ip address add address=<ip/mask> interface=<name>");
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // IP ROUTE COMMANDS
     if (fullCmd.startsWith('/ip route') || fullCmd.startsWith('ip route')) {
       if (tokens.includes('add')) {
         const dst = getArg('dst-address') || '0.0.0.0/0';
         const gw = getArg('gateway');
 
-        if (!gw) {
-          throw new Error(
-            "ERROR: Command incomplete.\n" +
-            "Missing parameter: gateway=\n" +
-            "Example: /ip route add dst-address=10.10.0.0/24 gateway=192.168.1.2"
-          );
-        }
+        if (!gw) throw new Error("ERROR: Command incomplete.\nMissing parameter: gateway=\nExample: /ip route add dst-address=10.10.0.0/24 gateway=192.168.1.2");
 
-        config.routes.push({
-          id: `rt-${Date.now()}`,
-          dstAddress: dst,
-          gateway: gw,
-          distance: 1,
-          disabled: false
-        });
+        config.routes.push({ id: `rt-${Date.now()}`, dstAddress: dst, gateway: gw, distance: 1, disabled: false });
+        modified = true;
         output = `Route to ${dst} via ${gw} added.`;
       } else if (tokens.includes('print')) {
         output = `Flags: A - ACTIVE, C - CONNECTED, S - STATIC, D - DYNAMIC\n #      DST-ADDRESS        GATEWAY         DISTANCE\n`;
@@ -864,27 +797,19 @@ const executeRouterOSCommand = (
       } else {
         throw new Error("ERROR: Command incomplete.\nExpected: /ip route add dst-address=<cidr> gateway=<ip>");
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // DHCP SERVER COMMANDS
     if (fullCmd.startsWith('/ip dhcp-server') || fullCmd.startsWith('ip dhcp-server')) {
       if (tokens.includes('add')) {
         const iface = getArg('interface');
         const pool = getArg('address-pool') || 'dhcp-pool1';
         const name = getArg('name') || 'dhcp1';
 
-        if (!iface) {
-          throw new Error("ERROR: Command incomplete.\nMissing interface parameter. Syntax: /ip dhcp-server add interface=ether1 address-pool=dhcp-pool1");
-        }
+        if (!iface) throw new Error("ERROR: Command incomplete.\nMissing interface parameter. Syntax: /ip dhcp-server add interface=ether1 address-pool=dhcp-pool1");
 
-        config.dhcpServers.push({
-          id: `dhcp-${Date.now()}`,
-          name,
-          interface: iface,
-          pool,
-          disabled: false
-        });
+        config.dhcpServers.push({ id: `dhcp-${Date.now()}`, name, interface: iface, pool, disabled: false });
+        modified = true;
         output = `DHCP Server '${name}' created on interface ${iface}`;
       } else if (tokens.includes('print')) {
         output = `Flags: X - DISABLED\n #   NAME           INTERFACE      ADDRESS-POOL\n`;
@@ -894,18 +819,14 @@ const executeRouterOSCommand = (
       } else {
         throw new Error("ERROR: Expected 'add' or 'print'");
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // DHCP CLIENT COMMANDS
     if (fullCmd.startsWith('/ip dhcp-client') || fullCmd.startsWith('ip dhcp-client')) {
       if (tokens.includes('add')) {
         const iface = getArg('interface') || 'ether1';
-        config.dhcpClient = {
-          enabled: true,
-          interface: iface,
-          status: 'searching'
-        };
+        config.dhcpClient = { enabled: true, interface: iface, status: 'searching' };
+        modified = true;
         output = `DHCP Client added on ${iface}. Searching for lease...`;
       } else if (tokens.includes('print')) {
         output = ` # INTERFACE    USE-PEER-DNS    ADD-DEFAULT-ROUTE    STATUS\n`;
@@ -921,28 +842,10 @@ const executeRouterOSCommand = (
       } else {
         throw new Error("ERROR: Expected 'add' or 'print'");
       }
-      return { config, output, error };
+      return { config, output, error, modified };
     }
 
-    // Fallback error suggestor
-    const validCommands = [
-      '/system identity', 
-      '/interface', 
-      '/ip address', 
-      '/ip route', 
-      '/ip dhcp-server',
-      '/ip dhcp-client',
-      '/tool ping', 
-      '/tool traceroute',
-      '/export'
-    ];
-    const suggestion = findClosestCommand(tokens[0], validCommands);
-    
     let errMessage = `ERROR: Unknown command or syntax error at '${tokens[0]}'\n`;
-    errMessage += `       ${'^'.repeat(tokens[0].length)}\n`;
-    if (suggestion) {
-      errMessage += `Did you mean: ${suggestion} ?\n`;
-    }
     errMessage += `Type '?' for supported RouterOS v7 syntax commands.`;
     throw new Error(errMessage);
 
@@ -950,7 +853,7 @@ const executeRouterOSCommand = (
     error = err.message || 'Syntax Error';
   }
 
-  return { config, output, error };
+  return { config, output, error, modified };
 };
 
 interface CLIHighlightInputProps {
@@ -961,29 +864,38 @@ interface CLIHighlightInputProps {
 }
 
 const CLIHighlightInput: React.FC<CLIHighlightInputProps> = ({ value, onChange, onKeyDown, inputRef }) => {
+  const bgRef = useRef<HTMLDivElement | null>(null);
+
   const renderTokens = () => {
     if (!value) return <span className="text-slate-500">Type RouterOS command...</span>;
-    const parts = value.split(' ');
+    const parts = value.split(/(\s+)/);
+    
     return parts.map((part, idx) => {
+      if (/^\s+$/.test(part)) return <span key={idx}>{part}</span>;
+
       let colorClass = 'text-slate-100';
       if (part.startsWith('/') || idx === 0) colorClass = 'text-cyan-400 font-bold';
       else if (part.includes('=')) {
         const [k, v] = part.split('=');
         return (
-          <span key={idx} className="mr-1.5">
+          <span key={idx}>
             <span className="text-emerald-400">{k}=</span>
             <span className="text-amber-300">{v || ''}</span>
           </span>
         );
       } else if (part === '?') colorClass = 'text-yellow-400 font-bold';
 
-      return <span key={idx} className={`${colorClass} mr-1.5`}>{part}</span>;
+      return <span key={idx} className={colorClass}>{part}</span>;
     });
   };
 
   return (
-    <div className="relative flex-1 flex items-center font-mono">
-      <div className="absolute inset-0 pointer-events-none whitespace-pre flex items-center text-sm">
+    <div className="relative flex-1 h-[1.5em] font-mono flex items-center">
+      <div 
+        ref={bgRef}
+        className="absolute top-0 left-0 w-full h-full pointer-events-none whitespace-pre overflow-hidden flex items-center z-0 m-0 p-0"
+        style={{ fontFamily: 'inherit', fontSize: 'inherit', lineHeight: 'inherit', letterSpacing: 'inherit' }}
+      >
         {renderTokens()}
       </div>
       <input
@@ -992,7 +904,11 @@ const CLIHighlightInput: React.FC<CLIHighlightInputProps> = ({ value, onChange, 
         value={value}
         onChange={onChange}
         onKeyDown={onKeyDown}
-        className="w-full bg-transparent text-transparent caret-cyan-400 font-mono text-sm outline-none shadow-none z-10"
+        onScroll={(e) => {
+          if (bgRef.current) bgRef.current.scrollLeft = e.currentTarget.scrollLeft;
+        }}
+        className="absolute top-0 left-0 w-full h-full bg-transparent text-transparent caret-cyan-400 outline-none shadow-none z-10 whitespace-pre overflow-x-auto m-0 p-0"
+        style={{ fontFamily: 'inherit', fontSize: 'inherit', lineHeight: 'inherit', letterSpacing: 'inherit' }}
         spellCheck="false"
         autoComplete="off"
       />
@@ -1030,7 +946,7 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [history]);
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
       e.preventDefault();
       if (!input.trim()) {
@@ -1042,11 +958,9 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
       setHistoryIdx(-1);
 
       const currentPrompt = `[${config.user.name}@${config.identity}] > ${input}`;
-      const { config: newConf, output, error } = executeRouterOSCommand(input, node, globalState);
+      const { config: newConf, output, error, modified } = executeRouterOSCommand(input, node, globalState);
 
-      if (JSON.stringify(newConf) !== JSON.stringify(config)) {
-        updateNode(node.id, newConf);
-      }
+      if (modified) updateNode(node.id, newConf);
 
       setHistory(h => [
         ...h,
@@ -1079,7 +993,7 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
       else if (input.startsWith('/ip r')) setInput('/ip route ');
       else if (input.startsWith('/ip d')) setInput('/ip dhcp-server ');
     }
-  };
+  }, [input, cmdHistory, historyIdx, config, node, globalState, updateNode]);
 
   const themeClasses = {
     routeros: 'bg-[#030712] text-slate-200 border-cyan-500/30',
@@ -1089,8 +1003,6 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
 
   return (
     <div className={`w-[520px] h-full flex flex-col border-l shadow-2xl z-40 relative font-mono transition-colors ${themeClasses}`}>
-      
-      {/* Terminal Header Bar */}
       <div className="p-3 bg-slate-900/90 border-b border-white/10 flex justify-between items-center shrink-0">
         <div className="flex items-center gap-2">
           <Terminal size={18} className="text-cyan-400" />
@@ -1104,26 +1016,21 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
           <button 
             onClick={() => setFontSize(s => s >= 18 ? 12 : s + 2)} 
             className="p-1 hover:bg-white/10 rounded text-xs text-slate-400 hover:text-white"
-            title="Toggle Font Size"
           >
             {fontSize}px
           </button>
-          
           <button 
             onClick={() => setTheme(t => t === 'routeros' ? 'matrix' : t === 'matrix' ? 'dark' : 'routeros')} 
             className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white"
-            title="Switch Theme"
           >
             <Eye size={16} />
           </button>
-
           <button onClick={onClose} className="p-1 hover:bg-white/10 rounded text-slate-400 hover:text-white">
             <X size={18} />
           </button>
         </div>
       </div>
 
-      {/* Terminal Body Screen */}
       <div 
         className="flex-1 overflow-y-auto p-4 leading-relaxed relative cursor-text select-text"
         style={{ fontSize: `${fontSize}px` }}
@@ -1133,7 +1040,6 @@ const RouterOSTerminal: React.FC<RouterOSTerminalProps> = ({ node, globalState, 
           <div className="h-full flex flex-col items-center justify-center text-slate-500 gap-3">
             <Power size={32} className="animate-pulse text-red-400" />
             <p className="text-sm font-sans">Device is currently powered {config.powerState.toUpperCase()}</p>
-            <p className="text-xs text-slate-600 font-sans">Power ON device from WinBox or toolbar to access RouterOS CLI.</p>
           </div>
         ) : (
           <>
@@ -1183,6 +1089,15 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
 
   const handleAddIp = () => {
     if (!newIp.address.includes('/')) return;
+    
+    const allowedIndependent = ['vlan', 'bridge', 'loopback', 'tunnel'];
+    const isIndependent = allowedIndependent.some(pre => newIp.interface.toLowerCase().startsWith(pre));
+
+    if (!isIndependent && config.ipAddresses.some(ip => ip.interface === newIp.interface)) {
+      alert(`Interface '${newIp.interface}' already has an IP Address configured. RouterOS rule: One IP per logical interface.`);
+      return;
+    }
+
     const updatedIps: IPAddress[] = [
       ...config.ipAddresses,
       {
@@ -1219,8 +1134,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
 
   return (
     <div className="w-[480px] bg-[#0A0F1D] border-l border-white/10 flex flex-col h-full z-30 font-sans">
-      
-      {/* Header Bar */}
       <div className="p-4 bg-gradient-to-r from-cyan-950/60 to-slate-900 border-b border-white/10 flex justify-between items-center">
         <div>
           <h3 className="text-white font-bold text-base flex items-center gap-2">
@@ -1241,7 +1154,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
         </button>
       </div>
 
-      {/* Navigation Tabs */}
       <div className="flex border-b border-white/10 bg-slate-950 px-2 pt-2 gap-1 overflow-x-auto text-xs font-medium">
         {(['interfaces', 'addresses', 'routes', 'dhcp', 'system'] as const).map(tab => (
           <button
@@ -1256,10 +1168,7 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
         ))}
       </div>
 
-      {/* Tab Content */}
       <div className="flex-1 overflow-y-auto p-4 text-xs text-slate-300">
-        
-        {/* INTERFACES TAB */}
         {activeTab === 'interfaces' && (
           <div className="space-y-3">
             <h4 className="font-bold text-slate-200 text-sm mb-2">Interfaces</h4>
@@ -1300,7 +1209,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
           </div>
         )}
 
-        {/* ADDRESSES TAB */}
         {activeTab === 'addresses' && (
           <div className="space-y-4">
             <div className="bg-slate-900/60 p-3 rounded-xl border border-white/10 space-y-2">
@@ -1354,7 +1262,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
           </div>
         )}
 
-        {/* ROUTES TAB */}
         {activeTab === 'routes' && (
           <div className="space-y-4">
             <div className="bg-slate-900/60 p-3 rounded-xl border border-white/10 space-y-2">
@@ -1410,7 +1317,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
           </div>
         )}
 
-        {/* DHCP TAB */}
         {activeTab === 'dhcp' && (
           <div className="space-y-4">
             <div className="bg-slate-900/60 p-3 rounded-xl border border-white/10 space-y-3">
@@ -1456,7 +1362,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
           </div>
         )}
 
-        {/* SYSTEM TAB */}
         {activeTab === 'system' && (
           <div className="space-y-4">
             <div className="bg-slate-900/60 p-4 rounded-xl border border-white/10 space-y-3">
@@ -1468,7 +1373,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
                 className="w-full bg-black/50 border border-white/10 rounded px-3 py-1.5 text-white font-mono text-xs outline-none focus:border-cyan-500"
               />
             </div>
-
             <div className="bg-slate-900/60 p-4 rounded-xl border border-white/10 space-y-3">
               <h5 className="font-bold text-slate-200">User Authentication</h5>
               <div>
@@ -1483,7 +1387,6 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
             </div>
           </div>
         )}
-
       </div>
     </div>
   );
@@ -1492,13 +1395,72 @@ const WinBoxGUI: React.FC<WinBoxGUIProps> = ({ node, updateNode, globalState }) 
 interface PatchCableModalProps {
   sourceNode: NodeData;
   targetNode: NodeData;
-  onConnect: (sourcePort: string, targetPort: string) => void;
+  edges: EdgeData[];
+  onConnect: (sourcePort: string, targetPort: string, cableType: string) => void;
   onClose: () => void;
 }
 
-const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNode, onConnect, onClose }) => {
+const getPortMediaType = (portName: string): string => {
+  if (portName.startsWith('ether')) return 'RJ45';
+  if (portName.startsWith('sfp')) return 'SFP';
+  if (portName.startsWith('serial')) return 'Serial';
+  if (portName.startsWith('console')) return 'Console';
+  if (portName.startsWith('coax')) return 'Coaxial';
+  if (portName.startsWith('usb')) return 'USB';
+  return 'Unknown';
+};
+
+const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNode, edges, onConnect, onClose }) => {
   const [srcPort, setSrcPort] = useState<string>(sourceNode.data.config.interfaces[0]?.name || 'ether1');
   const [tgtPort, setTgtPort] = useState<string>(targetNode.data.config.interfaces[0]?.name || 'ether1');
+  const [cableType, setCableType] = useState<string>('RJ45 Straight Through');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleConnect = () => {
+    const isOccupied = (nid: string, port: string) => edges.some(e =>
+      (e.sourceId === nid && e.sourcePort === port) ||
+      (e.targetId === nid && e.targetPort === port)
+    );
+
+    if (isOccupied(sourceNode.id, srcPort)) {
+      return setErrorMsg(`Port ${srcPort} on ${sourceNode.data.config.identity} already occupied.`);
+    }
+    if (isOccupied(targetNode.id, tgtPort)) {
+      return setErrorMsg(`Port ${tgtPort} on ${targetNode.data.config.identity} already occupied.`);
+    }
+
+    const sm = getPortMediaType(srcPort);
+    const tm = getPortMediaType(tgtPort);
+
+    const matchMedia = (m: string, c: string) => {
+      if (m === 'RJ45') return c.includes('RJ45');
+      if (m === 'SFP') return c.includes('Fiber') || c.includes('DAC');
+      if (m === 'Serial') return c.includes('Serial');
+      if (m === 'Console') return c.includes('Console');
+      if (m === 'Coaxial') return c.includes('Coaxial');
+      if (m === 'USB') return c.includes('USB');
+      return false;
+    };
+
+    if (!matchMedia(sm, cableType) || !matchMedia(tm, cableType)) {
+      return setErrorMsg(`Media type mismatch. ${cableType} is incompatible with selected ports.`);
+    }
+
+    if (cableType.includes('RJ45')) {
+      const isStraight = cableType.includes('Straight');
+      const group1 = ['switch'];
+      const isSrcGroup1 = group1.includes(sourceNode.type.toLowerCase());
+      const isTgtGroup1 = group1.includes(targetNode.type.toLowerCase());
+
+      if (isSrcGroup1 !== isTgtGroup1) {
+        if (!isStraight) return setErrorMsg('Wrong Cable! Router/PC/Server to Switch requires RJ45 Straight Through.');
+      } else {
+        if (isStraight) return setErrorMsg('Wrong Cable! Like devices require RJ45 Cross Over.');
+      }
+    }
+
+    onConnect(srcPort, tgtPort, cableType);
+  };
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
@@ -1509,6 +1471,13 @@ const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNod
           </h3>
           <button onClick={onClose} className="text-slate-400 hover:text-white"><X size={20} /></button>
         </div>
+
+        {errorMsg && (
+          <div className="bg-red-500/10 border border-red-500/30 text-red-400 p-3 rounded-lg text-xs font-bold flex items-start gap-2">
+            <AlertCircle size={16} className="shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
 
         <div className="space-y-4">
           <div className="bg-slate-900/80 p-3 rounded-xl border border-white/5 space-y-1">
@@ -1538,15 +1507,26 @@ const PatchCableModal: React.FC<PatchCableModalProps> = ({ sourceNode, targetNod
               ))}
             </select>
           </div>
+
+          <div className="bg-slate-900/80 p-3 rounded-xl border border-white/5 space-y-1">
+            <label className="text-[10px] text-slate-400 font-bold">Cable Type:</label>
+            <select 
+              value={cableType} 
+              onChange={(e) => setCableType(e.target.value)}
+              className="w-full bg-black/60 border border-cyan-500/30 rounded-lg p-2 text-xs text-cyan-100 outline-none focus:border-cyan-400"
+            >
+              {CABLE_TYPES.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
         </div>
 
         <div className="flex gap-3 pt-2">
-          <button onClick={onClose} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold">
+          <button onClick={onClose} className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors">
             Cancel
           </button>
           <button 
-            onClick={() => onConnect(srcPort, tgtPort)} 
-            className="flex-1 py-2 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-white rounded-xl text-xs font-bold shadow-lg"
+            onClick={handleConnect} 
+            className="flex-1 py-2 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-white rounded-xl text-xs font-bold shadow-lg transition-colors"
           >
             Connect Cable
           </button>
@@ -1565,7 +1545,7 @@ interface TopologyNodeProps {
   isConnectingMode: boolean;
 }
 
-const TopologyNode: React.FC<TopologyNodeProps> = ({ 
+const TopologyNode = React.memo<TopologyNodeProps>(({ 
   node, 
   isSelected, 
   onSelect, 
@@ -1610,7 +1590,7 @@ const TopologyNode: React.FC<TopologyNodeProps> = ({
       </div>
     </div>
   );
-};
+});
 
 interface EdgeLineProps {
   source: NodeData;
@@ -1619,7 +1599,7 @@ interface EdgeLineProps {
   edge: EdgeData;
 }
 
-const EdgeLine: React.FC<EdgeLineProps> = ({ source, target, isSelected, edge }) => {
+const EdgeLine = React.memo<EdgeLineProps>(({ source, target, isSelected, edge }) => {
   const dx = target.position.x - source.position.x;
   const dy = target.position.y - source.position.y;
   const dist = Math.sqrt(dx * dx + dy * dy);
@@ -1658,7 +1638,7 @@ const EdgeLine: React.FC<EdgeLineProps> = ({ source, target, isSelected, edge })
       </text>
     </g>
   );
-};
+});
 
 export default function App() {
   const [nodes, setNodes] = useState<NodeData[]>([
@@ -1685,7 +1665,7 @@ export default function App() {
 
   const canvasRef = useRef<HTMLDivElement | null>(null);
 
-  const handleNodeMouseDown = (id: string, e: React.MouseEvent, isClick = false) => {
+  const handleNodeMouseDown = useCallback((id: string, e: React.MouseEvent, isClick = false) => {
     if (connectSource) return;
     if (!isClick && canvasRef.current) {
       const node = nodes.find(n => n.id === id);
@@ -1694,7 +1674,7 @@ export default function App() {
       setDraggingNode({ id, offsetX: e.clientX - rect.left - node.position.x, offsetY: e.clientY - rect.top - node.position.y });
     }
     setSelectedId(id);
-  };
+  }, [connectSource, nodes]);
 
   const handleMouseMove = useCallback((e: MouseEvent) => {
     if (!draggingNode || !canvasRef.current) return;
@@ -1717,7 +1697,7 @@ export default function App() {
     };
   }, [draggingNode, handleMouseMove, handleMouseUp]);
 
-  const addNode = (type: string) => {
+  const addNode = useCallback((type: string) => {
     const id = `node-${Date.now()}`;
     const newNode: NodeData = {
       id,
@@ -1727,13 +1707,13 @@ export default function App() {
     };
     setNodes(prev => [...prev, newNode]);
     setSelectedId(id);
-  };
+  }, []);
 
-  const updateNodeConfig = (id: string, newConfig: DeviceConfig) => {
+  const updateNodeConfig = useCallback((id: string, newConfig: DeviceConfig) => {
     setNodes(prev => prev.map(n => n.id === id ? { ...n, data: { config: newConfig } } : n));
-  };
+  }, []);
 
-  const handleConnectStart = (targetId: string) => {
+  const handleConnectStart = useCallback((targetId: string) => {
     if (!connectSource) {
       setConnectSource(targetId);
     } else {
@@ -1743,30 +1723,31 @@ export default function App() {
         setConnectSource(null);
       }
     }
-  };
+  }, [connectSource]);
 
-  const finalizeCablePatch = (sourcePort: string, targetPort: string) => {
+  const finalizeCablePatch = useCallback((sourcePort: string, targetPort: string, cableType: string) => {
     if (!connectSource || !patchModalTarget) return;
     const newEdge: EdgeData = {
       id: `edge-${Date.now()}`,
       sourceId: connectSource,
       targetId: patchModalTarget,
       sourcePort,
-      targetPort
+      targetPort,
+      cableType
     };
     setEdges(prev => [...prev, newEdge]);
     setConnectSource(null);
     setPatchModalTarget(null);
-  };
+  }, [connectSource, patchModalTarget]);
 
-  const deleteSelected = () => {
+  const deleteSelected = useCallback(() => {
     if (!selectedId) return;
     setNodes(prev => prev.filter(n => n.id !== selectedId));
     setEdges(prev => prev.filter(e => e.sourceId !== selectedId && e.targetId !== selectedId));
     setSelectedId(null);
-  };
+  }, [selectedId]);
 
-  const loadPresetLab = () => {
+  const loadPresetLab = useCallback(() => {
     const r1Id = `node-r1`;
     const pc1Id = `node-pc1`;
 
@@ -1807,16 +1788,14 @@ export default function App() {
     };
 
     setNodes([r1, pc1]);
-    setEdges([{ id: 'edge-preset', sourceId: r1Id, targetId: pc1Id, sourcePort: 'ether1', targetPort: 'ether1' }]);
+    setEdges([{ id: 'edge-preset', sourceId: r1Id, targetId: pc1Id, sourcePort: 'ether1', targetPort: 'ether1', cableType: 'RJ45 Cross Over' }]);
     setSelectedId(r1Id);
-  };
+  }, []);
 
-  const selectedNode = nodes.find(n => n.id === selectedId);
+  const selectedNode = useMemo(() => nodes.find(n => n.id === selectedId), [nodes, selectedId]);
 
   return (
     <div className="flex h-screen w-full bg-[#050811] font-sans text-slate-300 overflow-hidden select-none">
-      
-      {/* Sidebar Tool Palette */}
       <div className="w-20 bg-[#0A101D]/90 backdrop-blur-xl border-r border-white/5 flex flex-col items-center py-6 gap-6 z-20 shadow-2xl">
         <div className="w-12 h-12 bg-gradient-to-br from-cyan-500 to-blue-600 rounded-2xl flex items-center justify-center text-white shadow-[0_0_20px_rgba(0,229,255,0.4)]">
           <Activity size={26} strokeWidth={2.5} />
@@ -1841,10 +1820,7 @@ export default function App() {
         </div>
       </div>
 
-      {/* Main Interactive Canvas Area */}
       <div className="flex-1 flex flex-col relative">
-        
-        {/* Navigation Bar */}
         <div className="h-16 border-b border-white/5 bg-[#0A101D]/80 backdrop-blur-md flex items-center justify-between px-8 z-20">
           <div className="flex items-center gap-4">
             <h1 className="text-xl font-bold text-white tracking-wide flex items-center gap-2">
@@ -1865,7 +1841,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Canvas Area */}
         <div
           ref={canvasRef}
           className="flex-1 relative overflow-hidden"
@@ -1879,7 +1854,6 @@ export default function App() {
             backgroundSize: '36px 36px'
           }}
         >
-          {/* Cables SVG Layer */}
           <svg className="absolute inset-0 w-full h-full pointer-events-none z-0">
             {edges.map(edge => {
               const src = nodes.find(n => n.id === edge.sourceId);
@@ -1889,7 +1863,6 @@ export default function App() {
             })}
           </svg>
 
-          {/* Node Overlay */}
           {nodes.map(node => (
             <TopologyNode
               key={node.id}
@@ -1902,7 +1875,6 @@ export default function App() {
             />
           ))}
 
-          {/* Bottom Control Dock */}
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 bg-[#0A101D]/90 backdrop-blur-xl border border-white/10 p-2 rounded-2xl flex items-center gap-3 shadow-2xl z-30">
             {connectSource ? (
               <div className="flex items-center gap-3 px-5 py-1.5 text-xs text-green-400 font-medium">
@@ -1958,7 +1930,6 @@ export default function App() {
         </div>
       </div>
 
-      {/* Side Configuration Panel (CLI Terminal or WinBox GUI) */}
       {selectedNode && (
         panelMode === 'terminal' ? (
           <RouterOSTerminal
@@ -1976,11 +1947,11 @@ export default function App() {
         )
       )}
 
-      {/* Interface Port Cable Selection Modal */}
       {patchModalTarget && (
         <PatchCableModal
           sourceNode={nodes.find(n => n.id === connectSource)!}
           targetNode={nodes.find(n => n.id === patchModalTarget)!}
+          edges={edges}
           onConnect={finalizeCablePatch}
           onClose={() => { setConnectSource(null); setPatchModalTarget(null); }}
         />
