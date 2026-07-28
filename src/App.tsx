@@ -1758,7 +1758,7 @@ export default function App() {
     localStorage.setItem('mikrolab_edges', JSON.stringify(edges));
   }, [nodes, edges]);
 
-  const handleNodePointerDown = useCallback((id: string, e: React.PointerEvent, isClick = false) => {
+  const handleNodePointerDown = useCallback((id: string, e: React.MouseEvent | React.PointerEvent, isClick?: boolean) => {
     if (connectSource) return;
     if (!isClick && canvasRef.current) {
       const node = nodes.find(n => n.id === id);
